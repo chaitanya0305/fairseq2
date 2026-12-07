@@ -90,6 +90,18 @@ class MoE(FeedForwardNetwork):
         # If set, is used at the end of the forward to reduce the output
         self.tp_gang = None
 
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        """Reset the parameters of the router."""
+        # The router is created with `torch.empty`; initialize it so that a
+        # model trained from scratch does not start from uninitialized memory.
+        model_dim = self.router.size(0)
+
+        std = model_dim**-0.5
+
+        nn.init.trunc_normal_(self.router, mean=0.0, std=std, a=-3 * std, b=3 * std)
+
     @override
     def forward(self, seqs: torch.Tensor) -> torch.Tensor:
         """

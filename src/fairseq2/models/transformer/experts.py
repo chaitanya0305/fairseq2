@@ -87,6 +87,12 @@ def create_expert_glu_layers(
         module.activation = activation
 
 
+def _init_expert_weight(weight: Tensor, *, fan_in: int) -> None:
+    std = fan_in**-0.5
+
+    torch.nn.init.trunc_normal_(weight, mean=0.0, std=std, a=-3 * std, b=3 * std)
+
+
 def _forward_glu_bmm_with_folded_experts(
     x: Tensor,
     gate_proj: Tensor,
@@ -197,6 +203,18 @@ class GroupedExpertNetwork(ExpertNetwork):
             device=device,
             dtype=dtype,
         )
+
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        """Reset the parameters of the experts."""
+        # The weights are created with `torch.empty`; without this they would
+        # hold whatever happens to be in memory when the model is trained from
+        # scratch. Each weight is folded as (num_experts x in_dim, out_dim), so
+        # use the per-expert fan-in.
+        _init_expert_weight(self.gate_proj, fan_in=self.model_dim)
+        _init_expert_weight(self.inner_proj, fan_in=self.model_dim)
+        _init_expert_weight(self.output_proj, fan_in=self.inner_dim)
 
     def forward(self, x: Tensor) -> Tensor:
         """
