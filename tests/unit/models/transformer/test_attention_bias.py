@@ -10,9 +10,11 @@ import torch
 
 from fairseq2.models.transformer import (
     ALiBiAttentionBias,
+    AttentionBiasCache,
     CausalAttentionBias,
     materialize_attention_bias,
 )
+from fairseq2.models.transformer.attention_bias import maybe_get_attention_bias_tensor
 from fairseq2.nn import BatchLayout
 from tests.common import assert_close, device
 
@@ -69,6 +71,66 @@ class TestCausalAttentionBias:
         )
 
         assert_close(bias, expected_bias)
+
+    def test_materialize_works_when_keys_exceed_attn_window_len(self) -> None:
+        # The window (4) is wider than the queries (2) but narrower than the
+        # keys (6), as happens when decoding on top of a KV cache.
+        attn_bias = CausalAttentionBias(attn_window_len=4)
+
+        q_layout = BatchLayout((1, 2), seq_lens=None, device=device)
+        k_layout = BatchLayout((1, 6), seq_lens=None, device=device)
+
+        bias = materialize_attention_bias(
+            attn_bias, q_layout, k_layout, device=device, dtype=torch.float32
+        )
+
+        assert bias.shape == (2, 6)
+
+        inf = -torch.inf
+
+        expected_bias = torch.tensor(
+            [
+                [inf, 0.0, 0.0, 0.0, 0.0, inf],
+                [inf, inf, 0.0, 0.0, 0.0, 0.0],
+            ],
+            device=device,
+        )
+
+        assert_close(bias, expected_bias)
+
+    def test_get_bias_tensor_applies_attn_window_len_to_single_query(self) -> None:
+        attn_bias = CausalAttentionBias(attn_window_len=3)
+
+        q = torch.zeros((1, 1, 2, 4), device=device)
+
+        q_layout = BatchLayout((1, 1), seq_lens=None, device=device)
+        k_layout = BatchLayout((1, 5), seq_lens=None, device=device)
+
+        bias = maybe_get_attention_bias_tensor(
+            attn_bias, q, q_layout, k_layout, AttentionBiasCache()
+        )
+
+        assert bias is not None
+
+        inf = -torch.inf
+
+        expected_bias = torch.tensor([[inf, inf, 0.0, 0.0, 0.0]], device=device)
+
+        assert_close(bias, expected_bias)
+
+    def test_get_bias_tensor_skips_single_query_within_attn_window_len(self) -> None:
+        attn_bias = CausalAttentionBias(attn_window_len=5)
+
+        q = torch.zeros((1, 1, 2, 4), device=device)
+
+        q_layout = BatchLayout((1, 1), seq_lens=None, device=device)
+        k_layout = BatchLayout((1, 5), seq_lens=None, device=device)
+
+        bias = maybe_get_attention_bias_tensor(
+            attn_bias, q, q_layout, k_layout, AttentionBiasCache()
+        )
+
+        assert bias is None
 
 
 class TestALiBiAttentionBias:

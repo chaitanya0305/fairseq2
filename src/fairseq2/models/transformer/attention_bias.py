@@ -76,7 +76,7 @@ class CausalAttentionBias(AttentionBias):
         self, q_len: int, k_len: int, device: Device, dtype: DataType
     ) -> Tensor:
         if self.attn_window_len is None:
-            attn_window_len = q_len
+            attn_window_len = k_len
         else:
             attn_window_len = self.attn_window_len
 
@@ -190,7 +190,7 @@ class ALiBiAttentionBias(AttentionBias):
             causal_bias = _create_causal_bias_tensor(
                 q_len,
                 k_len,
-                q_len,
+                k_len,
                 from_bottom_right=True,
                 device=device,
                 dtype=dtype,
@@ -224,7 +224,10 @@ def _create_causal_bias_tensor(
 
     bias.tril_(diagonal=d)
 
-    if attn_window_len < q_len:
+    # The window has to be checked against `k_len`, not `q_len`. When keys
+    # extend past the queries (e.g. incremental decoding with a KV cache, where
+    # `q_len` is 1), a query can still see more than `attn_window_len` keys.
+    if attn_window_len < k_len:
         bias.triu_(diagonal=d - attn_window_len + 1)
 
     bias.log_()
@@ -380,7 +383,16 @@ def maybe_get_attention_bias_tensor(
         if full_q and full_k:
             return None
 
-    if isinstance(bias, CausalAttentionBias) or isinstance(bias, ChunkedAttentionBias):
+    if isinstance(bias, CausalAttentionBias):
+        if not q_layout.packed:
+            if q_layout.max_seq_len == 1:
+                # A single query attends to all keys, unless a sliding window
+                # is in effect and there are more keys than the window allows.
+                attn_window_len = bias.attn_window_len
+                if attn_window_len is None or k_layout.width <= attn_window_len:
+                    return None
+
+    if isinstance(bias, ChunkedAttentionBias):
         if not q_layout.packed:
             if q_layout.max_seq_len == 1:
                 return None

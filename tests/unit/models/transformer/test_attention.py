@@ -21,7 +21,7 @@ from fairseq2.models.transformer import (
     StandardMultiheadAttention,
     TorchSDPA,
 )
-from fairseq2.nn import BatchLayout
+from fairseq2.nn import BatchLayout, IncrementalStateBag
 from tests.common import assert_close, device
 
 
@@ -156,3 +156,53 @@ class TestStandardMultiheadAttention:
         )
 
         assert result.shape == seqs.shape
+
+    @pytest.mark.parametrize("attn_window_len", [3, 4, 16])
+    def test_incremental_decoding_matches_full_forward_with_attn_window_len(
+        self, attn_window_len: int
+    ) -> None:
+        """
+        Decoding one step at a time with a KV cache must give the same result
+        as a single forward pass over the whole sequence, including after the
+        sequence has grown past the sliding attention window.
+        """
+        model_dim = 16
+
+        sdpa = TorchSDPA(CausalAttentionBias(attn_window_len=attn_window_len))
+
+        mha = StandardMultiheadAttention(model_dim, 2, sdpa, device=device)
+
+        mha.eval()
+
+        seq_len = 10
+
+        seqs = torch.randn((2, seq_len, model_dim), device=device)
+
+        seqs_layout = BatchLayout.of(seqs)
+
+        expected = mha(seqs, seqs_layout, seqs, seqs_layout, seqs, AttentionBiasCache())
+
+        state_bag = IncrementalStateBag(max_num_steps=seq_len + 1)
+
+        steps = []
+
+        for step_nr in range(seq_len):
+            step_seqs = seqs[:, step_nr : step_nr + 1]
+
+            step_layout = BatchLayout.of(step_seqs)
+
+            step_output = mha(
+                step_seqs,
+                step_layout,
+                step_seqs,
+                step_layout,
+                step_seqs,
+                AttentionBiasCache(),
+                state_bag=state_bag,
+            )
+
+            steps.append(step_output)
+
+            state_bag.increment_step_nr()
+
+        assert_close(torch.cat(steps, dim=1), expected)
