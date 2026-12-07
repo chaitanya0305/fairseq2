@@ -10,9 +10,12 @@ import torch
 
 from fairseq2.models.transformer import (
     ALiBiAttentionBias,
+    AttentionBiasCache,
     CausalAttentionBias,
+    ChunkedAttentionBias,
     materialize_attention_bias,
 )
+from fairseq2.models.transformer.attention_bias import maybe_get_attention_bias_tensor
 from fairseq2.nn import BatchLayout
 from tests.common import assert_close, device
 
@@ -67,6 +70,80 @@ class TestCausalAttentionBias:
             ],
             device=device,
         )
+
+        assert_close(bias, expected_bias)
+
+
+class TestChunkedAttentionBias:
+    def test_materialize_works(self) -> None:
+        attn_bias = ChunkedAttentionBias(attn_chunk_size=2)
+
+        q_layout = BatchLayout((1, 5), seq_lens=None, device=device)
+        k_layout = BatchLayout((1, 5), seq_lens=None, device=device)
+
+        bias = materialize_attention_bias(
+            attn_bias, q_layout, k_layout, device=device, dtype=torch.float32
+        )
+
+        assert bias.shape == (5, 5)
+
+        inf = -torch.inf
+
+        expected_bias = torch.tensor(
+            [
+                [0.0, inf, inf, inf, inf],
+                [0.0, 0.0, inf, inf, inf],
+                [inf, inf, 0.0, inf, inf],
+                [inf, inf, 0.0, 0.0, inf],
+                [inf, inf, inf, inf, 0.0],
+            ],
+            device=device,
+        )
+
+        assert_close(bias, expected_bias)
+
+    def test_materialize_works_when_keys_outnumber_queries(self) -> None:
+        attn_bias = ChunkedAttentionBias(attn_chunk_size=4)
+
+        q_layout = BatchLayout((1, 2), seq_lens=None, device=device)
+        k_layout = BatchLayout((1, 6), seq_lens=None, device=device)
+
+        bias = materialize_attention_bias(
+            attn_bias, q_layout, k_layout, device=device, dtype=torch.float32
+        )
+
+        assert bias.shape == (2, 6)
+
+        inf = -torch.inf
+
+        # The queries are at positions 4 and 5, both in the second chunk.
+        expected_bias = torch.tensor(
+            [
+                [inf, inf, inf, inf, 0.0, inf],
+                [inf, inf, inf, inf, 0.0, 0.0],
+            ],
+            device=device,
+        )
+
+        assert_close(bias, expected_bias)
+
+    def test_get_bias_tensor_restricts_single_query_to_its_chunk(self) -> None:
+        attn_bias = ChunkedAttentionBias(attn_chunk_size=3)
+
+        q = torch.zeros((1, 1, 2, 4), device=device)
+
+        q_layout = BatchLayout((1, 1), seq_lens=None, device=device)
+        k_layout = BatchLayout((1, 5), seq_lens=None, device=device)
+
+        bias = maybe_get_attention_bias_tensor(
+            attn_bias, q, q_layout, k_layout, AttentionBiasCache()
+        )
+
+        assert bias is not None
+
+        inf = -torch.inf
+
+        expected_bias = torch.tensor([[inf, inf, inf, 0.0, 0.0]], device=device)
 
         assert_close(bias, expected_bias)
 

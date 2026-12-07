@@ -121,23 +121,32 @@ class ChunkedAttentionBias(AttentionBias):
     def create_bias_tensor(
         self, q_len: int, k_len: int, device: Device, dtype: DataType
     ) -> Tensor:
-        if q_len != k_len:
-            raise ValueError(f"`q_len` and `k_len` must be equal: {q_len} != {k_len}")
+        if q_len > k_len:
+            raise ValueError(
+                f"`q_len` must be less than or equal to `k_len` ({k_len}), but is {q_len} instead."
+            )
 
-        # (S, S)
-        block_pos = (
-            torch.arange(q_len, device=device).unsqueeze(0) // self.attn_chunk_size
-        ) - (torch.arange(q_len, device=device).unsqueeze(1) // self.attn_chunk_size)
-        token_pos = torch.arange(q_len, device=device).unsqueeze(0) - torch.arange(
-            q_len, device=device
-        ).unsqueeze(1)
+        # Queries are aligned to the end of the keys (e.g. when decoding with
+        # a KV cache), so their absolute positions start at `k_len - q_len`.
+        # (S)
+        q_pos = torch.arange(k_len - q_len, k_len, device=device)
 
-        mask: Tensor = (block_pos == 0) & (token_pos <= 0)
+        # (S_kv)
+        k_pos = torch.arange(k_len, device=device)
 
-        mask = mask.to(dtype)
+        # A query attends to the keys of its own chunk, up to itself.
+        # (S, S_kv)
+        same_chunk = (q_pos[:, None] // self.attn_chunk_size) == (
+            k_pos[None, :] // self.attn_chunk_size
+        )
 
-        # (S, S)
-        return mask
+        mask = same_chunk & (k_pos[None, :] <= q_pos[:, None])
+
+        # The bias is additive: 0 where attention is allowed, -inf elsewhere.
+        # (S, S_kv)
+        bias = torch.zeros((q_len, k_len), device=device, dtype=dtype)
+
+        return bias.masked_fill_(~mask, -torch.inf)
 
     def __repr__(self) -> str:
         return f"ChunkedAttentionBias(attn_chunk_size={self.attn_chunk_size})"
@@ -380,10 +389,17 @@ def maybe_get_attention_bias_tensor(
         if full_q and full_k:
             return None
 
-    if isinstance(bias, CausalAttentionBias) or isinstance(bias, ChunkedAttentionBias):
+    if isinstance(bias, CausalAttentionBias):
         if not q_layout.packed:
             if q_layout.max_seq_len == 1:
                 return None
+
+    if isinstance(bias, ChunkedAttentionBias):
+        if not q_layout.packed:
+            if q_layout.max_seq_len == 1:
+                # A single query sees all keys only if they fit in one chunk.
+                if k_layout.width <= bias.attn_chunk_size:
+                    return None
 
     return _get_attention_bias_tensor(  # type: ignore[no-any-return]
         bias, q, q_layout, k_layout, bias_cache
